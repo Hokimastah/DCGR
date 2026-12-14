@@ -1,0 +1,65 @@
+num_classes: 7
+feature_dim: 512
+memory_size: 2000
+prototype_momentum: 0.9
+prototype_margin: 1.0
+lambda_proto: 0.2
+lambda_sep: 0.1
+lambda_ordinal: 0.0
+use_ordinal: false
+mask_unseen_classes: true
+classifier_type: cosine
+cosine_scale: 10.0
+learnable_cosine_scale: true
+imprint_new_classes: true
+use_class_balanced_focal: true
+focal_beta: 0.999
+adaptive_focal_beta: true
+focal_gamma: 1.0
+old_focal_beta: 0.999
+old_focal_gamma: 0.5
+logit_adjust_tau: 0.5
+lambda_aux: 0.5
+lambda_distill: 1.0
+distill_temperature: 2.0
+distill_memory_only: true
+distill_confidence_threshold: 0.0
+lambda_ranking: 0.5
+ranking_margin: 0.2
+ranking_topk: 1
+ordinal_aware_margin: true
+alternating_objectives: true
+old_phase_frequency: 2
+old_phase_distill_multiplier: 1.5
+old_phase_ranking_multiplier: 1.5
+balanced_replay: true
+balanced_base_sampling: true
+replay_memory_fraction: 0.5
+replay_fraction_mode: proportional
+replay_epoch_length: pool
+replay_reaugment: true
+sampler_seed: 1993
+dynamic_expansion: true
+dynamic_gate_init: -2.0
+freeze_shared_after_base: true
+memory_budget: per_seen_class
+memory_alpha_uncertainty: 1.0
+memory_beta_forgetting: 1.0
+memory_gamma_rarity: 1.5
+memory_selection: hybrid
+memory_representative_fraction: 0.6
+memory_uncertainty_fraction: 0.2
+forgetting_source: auto
+optimizer:
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: false
+data:
+  dataset_name: HAM10000
+  root: null
+  scenario: 3-2
+  image_size: 224
+  batch_size: 32
+  num_workers: 4
+  class_order: null
