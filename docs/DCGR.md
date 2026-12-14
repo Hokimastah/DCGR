@@ -81,3 +81,46 @@ Hyperparameter yang paling layak di-tune di split val: `recalib_epochs` (10–50
 * Fitur kelas baru diambil dari data latih yang baru saja dipelajari, jadi Gaussian-nya cenderung lebih rapat daripada fitur test. Jika old→new tetap tinggi, naikkan `gaussian_cov_scale` (misalnya 1,5) atau turunkan `recalib_real_fraction` untuk kelas baru.
 * Kompensasi drift hanya tepat untuk backbone ekspansi ADAIL, di mana bagian lama dibekukan. Dengan `dynamic_expansion=False`, kompensasi ini hanya pendekatan.
 * Kovarians penuh 512×512 per kelas cukup ringan untuk 5–8 kelas (sekitar 2 MB per kelas dalam float64).
+
+## 6. DCGR-concat (ADAIL 0.8): representasi concat seperti DER/LO2LN
+
+```python
+from adail import ADAILConfig
+config = ADAILConfig.dcgr_concat(num_classes=5, memory_size=100)
+config.optimizer.head_lr = 0.01        # classifier
+config.optimizer.backbone_lr = 0.001   # branch baru (LO2LN: convnet_new x0.1)
+# atau: ADAILConfig.from_yaml("configs/dcgr_concat/ham10000_3_1.yaml")
+```
+
+### 6.1 Kenapa concat
+
+Hasil RetinaMNIST 3-2 (100 epoch, memori 20/kelas, 3 urutan) menunjukkan masalah utama DCGR 0.7 adalah sampel kelas lama yang pindah ke kelas baru di sebelahnya (old→new 34–50% vs LO2LN 18%). Di mode `residual` (0.5–0.7), fitur akhir adalah `f_lama + gate · P · branch_baru`. Branch lama memang dibekukan, tetapi fitur yang dibaca classifier tetap berubah setiap kali branch baru belajar, jadi bobot kelas lama membaca fitur yang sudah bergeser.
+
+Mode `concat` mengikuti DER/LO2LN: fitur akhir adalah `[f_branch1, f_branch2, ...]`, lebar 512 × jumlah task. Koordinat branch lama tidak pernah berubah, karena trunk bersama dan branch lama dibekukan dalam mode eval.
+
+### 6.2 Apa yang disamakan dengan LO2LN
+
+| Komponen | LO2LN (`der.py`, `DynaCosineClassifier`) | DCGR-concat |
+|---|---|---|
+| Ekspansi | layer4 baru (salinan) di-concat, trunk dibekukan | sama (`expansion_mode="concat"`) |
+| Bobot kelas lama di koordinat lama | dibekukan (`old_weights: 0`) | dibekukan (`freeze_old_classifier_weights`) |
+| Bobot di koordinat baru | inisialisasi acak kecil, dilatih di fase new, dibekukan di fase old | sama (`concat_classifier_init="random"`, mask per elemen + pemulihan momentum) |
+| Fase old (setiap epoch ke-2) | branch baru beku, hanya bobot kelas baru × koordinat lama yang dilatih | sama |
+| Ranking UCIR | faktor 10, margin 0.4, pada cosine | `lambda_ranking=10`, `ranking_margin=0.4`, `ranking_space="cosine"`, tanpa pengecilan margin ordinal |
+| Distilasi | KL T=2 pada logit kelas lama, semua sampel | `distill_memory_only=False`, multiplier fase old 1.0 |
+| Kelas baru | imprinting dari fitur penuh | sama; head auxiliary di-imprint dari fitur branch baru |
+| LR | classifier 0.01, convnet_new ×0.1 | `head_lr`, `backbone_lr` |
+
+### 6.3 Apa yang ditambahkan di atas LO2LN, dan alasannya
+
+* **Sampler seimbang penuh** (exemplar ikut di-upsample). LO2LN hanya menyeimbangkan kelas baru dan mengandalkan bobot CB. Bobot CB di sini dihitung dari frekuensi sampler (`class_weight_counts="effective"`), jadi koreksinya tidak dobel.
+* **Loss ordinal** (`use_ordinal=True` di notebook), inti ADAIL untuk grade DR yang berurutan.
+* **Gaussian bank + kompensasi drift**, untuk head NCM dan Mahalanobis yang dilaporkan berdampingan. Bank di-*lift* secara eksak saat ekspansi (branch baru adalah salinan), dan pergeseran drift-nya nol di koordinat lama, jadi kompensasi hanya mengukur branch baru.
+* **Rekalibrasi classifier dimatikan.** Setelah task basis, data latih sudah dihafal (loss latih sekitar 0,006), jadi refit pada fitur latih tidak mengubah apa pun. Penggantinya adalah koreksi bias BiC pada held-out (di worker notebook paralel, 2 sampel/kelas, memori exemplar dikurangi agar total tetap sama).
+
+### 6.4 Status verifikasi dan yang perlu dibuktikan
+
+Unit test `tests/test_concat.py` (11 test) memeriksa bahwa koordinat lama tidak berubah setelah branch baru dilatih, lift bank Gaussian eksak, mask optimizer membekukan entri yang benar di kedua fase (termasuk momentum), drift nol di koordinat lama, skenario 3 task (1536 dimensi), dan checkpoint. Seluruh 89 test lulus. Belum ada hasil GPU pada data asli.
+
+
+Desain ini menyamakan semua mekanisme yang menentukan bias lama-vs-baru dengan LO2LN, lalu menambah BiC dan loss ordinal. Klaim bahwa DCGR-concat menyaingi LO2LN tetap harus dibuktikan dengan run GPU pada protokol yang sama. Di RetinaMNIST, SD antar urutan sekitar 1–6 poin BA, jadi selisih di bawah sekitar 3 poin belum bermakna. Ablation minimal: concat tanpa BiC, concat + BiC, dan concat + BiC tanpa ordinal.

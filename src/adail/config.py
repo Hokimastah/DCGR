@@ -86,6 +86,35 @@ DCGR_DEFAULTS: dict[str, Any] = {
     "report_all_heads": True,
 }
 
+# DCGR on a DER/LO2LN-style concatenated representation (0.8). Everything that
+# decides old-vs-new bias follows LO2LN (concat branches, frozen old-class
+# weights, a stability phase that only trains new-class weights on the frozen
+# coordinates, UCIR ranking 10 x margin 0.4 in cosine space, distillation on
+# every sample). The classifier is not refit on training features (they are
+# memorized after the base task); a held-out bias correction such as BiC is the
+# intended replacement. The Gaussian bank stays for the ncm/mahalanobis heads.
+DCGR_CONCAT_DEFAULTS: dict[str, Any] = {
+    **DCGR_DEFAULTS,
+    "expansion_mode": "concat",
+    "concat_classifier_init": "random",
+    "freeze_old_classifier_weights": True,
+    "recalibrate_classifier": False,
+    "use_class_balanced_focal": True,
+    "focal_gamma": 1.0,
+    "old_focal_gamma": 0.5,
+    "lambda_aux": 1.0,
+    "lambda_distill": 1.0,
+    "distill_temperature": 2.0,
+    "distill_memory_only": False,
+    "lambda_ranking": 10.0,
+    "ranking_margin": 0.4,
+    "ranking_space": "cosine",
+    "ranking_topk": 1,
+    "ordinal_aware_margin": False,
+    "old_phase_distill_multiplier": 1.0,
+    "old_phase_ranking_multiplier": 1.0,
+}
+
 
 @dataclass
 class ADAILConfig:
@@ -161,11 +190,29 @@ class ADAILConfig:
     # through its random training transform on every replay.
     replay_reaugment: bool = True
 
-    # Selective expansion duplicates only the high-level ResNet block. Outputs
-    # are fused back to feature_dim, so prototypes keep a fixed dimensionality.
+    # Selective expansion duplicates only the high-level ResNet block (layer4)
+    # for every new task; the shared trunk and earlier branches are frozen.
     dynamic_expansion: bool = True
     dynamic_gate_init: float = -2.0
     freeze_shared_after_base: bool = True
+    # How branch outputs are combined. "residual" (0.5-0.7) adds each new
+    # branch, through a gated projection, onto one feature_dim vector, so the
+    # features of old classes move whenever the new branch learns. "concat"
+    # (0.8, DER/LO2LN) concatenates them: the feature grows by feature_dim per
+    # task and the coordinates of earlier branches never change.
+    expansion_mode: str = "residual"
+    # concat only: how the classifier columns of a new branch start. "random"
+    # (LO2LN) uses small uniform noise, so every class keeps relying on the
+    # frozen coordinates until training gives the new branch weight. "copy"
+    # duplicates the previous branch's columns.
+    concat_classifier_init: str = "random"
+    # concat only (LO2LN): old-class weights on the old coordinates never move
+    # again. In the stability ("old") phase the new branch and every weight on
+    # its coordinates are frozen as well, so that phase only trains new-class
+    # weights on the frozen old coordinates: it teaches new classes to stay
+    # off old-class features. Residual mode instead freezes the new-class rows
+    # in that phase (0.5-0.7 behaviour).
+    freeze_old_classifier_weights: bool = True
 
     # "per_seen_class" keeps (memory_size // num_classes) * n_seen exemplars,
     # matching LO2LN/iCaRL fixed memory per class. "global" uses memory_size from
@@ -232,6 +279,10 @@ class ADAILConfig:
     def __post_init__(self) -> None:
         if self.classifier_type not in {"cosine", "linear"}:
             raise ValueError("classifier_type must be 'cosine' or 'linear'")
+        if self.expansion_mode not in {"residual", "concat"}:
+            raise ValueError("expansion_mode must be 'residual' or 'concat'")
+        if self.concat_classifier_init not in {"random", "copy"}:
+            raise ValueError("concat_classifier_init must be 'random' or 'copy'")
         if not 0.0 <= self.replay_memory_fraction < 1.0:
             raise ValueError("replay_memory_fraction must be in [0, 1)")
         if self.replay_fraction_mode not in {"fixed", "proportional"}:
@@ -292,6 +343,12 @@ class ADAILConfig:
         """A config with every DCGR component on; ``overrides`` win."""
 
         return cls(num_classes=num_classes, **{**DCGR_DEFAULTS, **overrides})
+
+    @classmethod
+    def dcgr_concat(cls, num_classes: int, **overrides: Any) -> ADAILConfig:
+        """DCGR on a concatenated (DER/LO2LN) representation; ``overrides`` win."""
+
+        return cls(num_classes=num_classes, **{**DCGR_CONCAT_DEFAULTS, **overrides})
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ADAILConfig:

@@ -29,6 +29,7 @@ from .metrics import (
     quadratic_weighted_kappa,
 )
 from .models import ADAILNet
+from .models.adail_model import lift_index
 from .modules import (
     class_balanced_focal_loss,
     effective_number_weights,
@@ -103,6 +104,9 @@ class ADAILTrainer:
         # plus exemplars) and effective exposure counts seen per epoch.
         self.current_train_counts: dict[int, int] = {}
         self.current_effective_train_counts: dict[int, int] = {}
+        # concat mode: width of the representation before this task's branch
+        # (None while there is no frozen block).
+        self.frozen_feature_dim: int | None = None
 
     def parameter_groups(self) -> list[dict[str, Any]]:
         """Trainable parameters split into a backbone group and a head group.
@@ -253,6 +257,70 @@ class ADAILTrainer:
                 if state_buffer is not None:
                     state_buffer[index] = 0 if buffer is None else buffer
 
+    def _concat_frozen_mask(self, phase: str, old_classes: list[int]) -> torch.Tensor | None:
+        """Classifier entries that sit out this step in concat mode (LO2LN).
+
+        Old-class rows on the frozen coordinates never move. In the stability
+        phase every column of the new branch is frozen as well, leaving only
+        new-class weights on the frozen coordinates (and the logit scale).
+        """
+
+        if not (
+            self.config.freeze_old_classifier_weights
+            and getattr(self.model, "is_concat", False)
+            and old_classes
+            and self.frozen_feature_dim is not None
+        ):
+            return None
+        weight = getattr(self.model.classifier, "weight", None)
+        if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+            return None
+        old_dim = int(self.frozen_feature_dim)
+        mask = torch.zeros(weight.shape, dtype=torch.bool, device=weight.device)
+        rows = torch.as_tensor(sorted(int(c) for c in old_classes), dtype=torch.long, device=weight.device)
+        mask[rows, :old_dim] = True
+        if phase == "old":
+            mask[:, old_dim:] = True
+        return mask
+
+    def _step_with_frozen_mask(
+        self,
+        optimizer: torch.optim.Optimizer,
+        weight_mask: torch.Tensor,
+        old_classes: list[int],
+    ) -> None:
+        """``optimizer.step()`` that leaves the masked classifier entries untouched.
+
+        Like ``_step_with_frozen_rows``: values and momentum are restored, so
+        weight decay and momentum do not move frozen entries either. A linear
+        classifier's bias is frozen for the old rows.
+        """
+
+        classifier = self.model.classifier
+        targets: list[tuple[torch.Tensor, torch.Tensor]] = []
+        weight = getattr(classifier, "weight", None)
+        if isinstance(weight, torch.Tensor) and weight.requires_grad:
+            targets.append((weight, weight_mask))
+        bias = getattr(classifier, "bias", None)
+        if isinstance(bias, torch.Tensor) and bias.requires_grad and old_classes:
+            bias_mask = torch.zeros(bias.shape, dtype=torch.bool, device=bias.device)
+            bias_mask[torch.as_tensor(sorted(old_classes), dtype=torch.long, device=bias.device)] = True
+            targets.append((bias, bias_mask))
+        saved = []
+        for param, mask in targets:
+            buffer = optimizer.state.get(param, {}).get("momentum_buffer")
+            saved.append(
+                (param, mask, param.detach().clone(), None if buffer is None else buffer.clone())
+            )
+        optimizer.step()
+        with torch.no_grad():
+            for param, mask, values, buffer in saved:
+                param.copy_(torch.where(mask, values, param))
+                state_buffer = optimizer.state.get(param, {}).get("momentum_buffer")
+                if state_buffer is not None:
+                    kept = torch.zeros_like(state_buffer) if buffer is None else buffer
+                    state_buffer.copy_(torch.where(mask, kept, state_buffer))
+
     def _replay_memory_fraction(self, replay_dataset: ReplayDataset) -> float:
         """Share of each balanced batch reserved for exemplars."""
 
@@ -361,18 +429,21 @@ class ADAILTrainer:
     ) -> None:
         loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
         features_all: list[torch.Tensor] = []
+        latest_all: list[torch.Tensor] = []
         labels_all: list[torch.Tensor] = []
         self.model.eval()
         for batch in loader:
             images, labels, _ = self._unpack_batch(batch)
             outputs = self.model.forward_details(images.to(self.device))
             features_all.append(outputs["features"].detach())
+            latest_all.append(outputs["latest_features"].detach())
             labels_all.append(labels.to(self.device, dtype=torch.long))
         if features_all:
             self.model.imprint_classes(
                 class_ids,
                 torch.cat(features_all),
                 torch.cat(labels_all),
+                aux_features=torch.cat(latest_all),
             )
 
     def fit_scenario(
@@ -427,8 +498,19 @@ class ADAILTrainer:
             if task_idx > 0:
                 self.model.freeze_old_model()
                 if self.config.dynamic_expansion:
-                    self.model.expand_representation()
+                    dim_before = int(self.model.feature_dim)
+                    self.model.expand_representation(
+                        classifier_init=self.config.concat_classifier_init
+                    )
                     self.model.reset_aux_classifier()
+                    dim_after = int(self.model.feature_dim)
+                    if dim_after != dim_before:
+                        # concat: the old coordinates are frozen from here on.
+                        self.frozen_feature_dim = dim_before
+                        if self.gaussian_bank is not None:
+                            self.gaussian_bank.lift(
+                                lift_index(dim_before, dim_after, self.model.branch_dim)
+                            )
 
             if self.config.imprint_new_classes:
                 self.imprint_new_classes(
@@ -739,6 +821,7 @@ class ADAILTrainer:
 
         epoch_feature_sums: dict[int, torch.Tensor] = {}
         epoch_feature_counts: dict[int, int] = {}
+        frozen_mask = self._concat_frozen_mask(phase, old_classes)
 
         for batch in tqdm(loader, desc=f"train-{phase}", leave=False):
             images, labels, memory_flags = self._unpack_batch(batch)
@@ -872,7 +955,11 @@ class ADAILTrainer:
             )
             total.backward()
             self._clip_gradients()
-            if phase == "old":
+            if frozen_mask is not None:
+                # concat (LO2LN): old-class weights on frozen coordinates never
+                # move; the stability phase trains new-class weights on them only.
+                self._step_with_frozen_mask(optimizer, frozen_mask, old_classes)
+            elif phase == "old":
                 # New-class classifier rows sit out the stability phase entirely.
                 self._step_with_frozen_rows(optimizer, new_classes)
             else:
@@ -1111,6 +1198,13 @@ class ADAILTrainer:
                 old_feats, _ = extract_features(
                     self.model.old_model, memory_dataset, self.device, batch_size, num_workers
                 )
+                if old_feats.shape[1] != mem_feats.shape[1]:
+                    # concat: the teacher has one branch less. Its feature is
+                    # lifted the same way as the bank, so the shift is zero on
+                    # every frozen coordinate and measures only the new branch.
+                    old_feats = old_feats[
+                        :, lift_index(old_feats.shape[1], mem_feats.shape[1], self.model.branch_dim)
+                    ]
                 norms = compensate_drift(
                     bank,
                     old_feats,
@@ -1306,6 +1400,7 @@ class ADAILTrainer:
                 "class_forgetting": self.class_forgetting,
                 "observed_class_counts": self.observed_class_counts,
                 "current_seen_classes": self.current_seen_classes,
+                "frozen_feature_dim": self.frozen_feature_dim,
                 "gaussian_bank": (
                     self.gaussian_bank.state_dict() if self.gaussian_bank is not None else None
                 ),
@@ -1341,6 +1436,8 @@ class ADAILTrainer:
         self.current_seen_classes = [
             int(value) for value in state.get("current_seen_classes", range(self.model.num_classes))
         ]
+        frozen_dim = state.get("frozen_feature_dim")
+        self.frozen_feature_dim = None if frozen_dim is None else int(frozen_dim)
         bank_state = state.get("gaussian_bank")
         if bank_state is not None:
             if self.gaussian_bank is None:

@@ -44,7 +44,7 @@ class SelectiveExpandableResNet18(nn.Module):
     avoiding the ever-growing prototype dimensionality of raw concatenation.
     """
 
-    feature_dim = 512
+    branch_dim = 512
     supports_expansion = True
 
     def __init__(
@@ -53,8 +53,16 @@ class SelectiveExpandableResNet18(nn.Module):
         weights: models.ResNet18_Weights | None = None,
         gate_init: float = -2.0,
         freeze_shared_after_base: bool = True,
+        mode: str = "residual",
     ) -> None:
         super().__init__()
+        if mode not in {"residual", "concat"}:
+            raise ValueError("mode must be 'residual' or 'concat'")
+        # "residual" (0.5-0.7): every new branch is added, gated, onto the same
+        # 512-d feature, so old-class features move when the new branch learns.
+        # "concat" (0.8, DER/LO2LN): branch outputs are concatenated; the old
+        # coordinates of every feature stay exactly as they were.
+        self.mode = mode
         if weights is None and pretrained:
             weights = models.ResNet18_Weights.DEFAULT
         base = models.resnet18(weights=weights)
@@ -81,12 +89,23 @@ class SelectiveExpandableResNet18(nn.Module):
     def num_branches(self) -> int:
         return len(self.branches)
 
+    @property
+    def feature_dim(self) -> int:
+        """Width of the fused feature: 512, or 512 per branch in concat mode."""
+
+        if self.mode == "concat":
+            return self.branch_dim * len(self.branches)
+        return self.branch_dim
+
     def _pooled(self, branch: nn.Module, shared: torch.Tensor) -> torch.Tensor:
         output = branch(shared)
         return torch.flatten(self.pool(output), 1)
 
     def forward_details(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         shared = self.shared(x)
+        if self.mode == "concat":
+            pooled = [self._pooled(branch, shared) for branch in self.branches]
+            return torch.cat(pooled, dim=1), pooled[-1]
         base_feature = self._pooled(self.branches[0], shared)
         fused = base_feature
         latest = base_feature
@@ -125,10 +144,15 @@ class SelectiveExpandableResNet18(nn.Module):
             self.shared.eval()
             self._shared_frozen = True
 
+        if self.mode == "concat":
+            # DER/LO2LN: no projection or gate; the copy adds 512 new coordinates.
+            self.branches.append(source)
+            return
+
         reference = next(source.parameters())
         projection = nn.Linear(
-            self.feature_dim,
-            self.feature_dim,
+            self.branch_dim,
+            self.branch_dim,
             bias=False,
             device=reference.device,
             dtype=reference.dtype,
@@ -144,16 +168,17 @@ class SelectiveExpandableResNet18(nn.Module):
 
     def set_latest_branch_trainable(self, trainable: bool) -> None:
         self.branches[-1].requires_grad_(trainable)
-        if len(self.branches) > 1:
+        has_projection = len(self.branches) > 1 and len(self.projections) > 0
+        if has_projection:
             self.projections[-1].requires_grad_(trainable)
             self.residual_gates[-1].requires_grad_(trainable)
         if trainable:
             self.branches[-1].train(self.training)
-            if len(self.branches) > 1:
+            if has_projection:
                 self.projections[-1].train(self.training)
         else:
             self.branches[-1].eval()
-            if len(self.branches) > 1:
+            if has_projection:
                 self.projections[-1].eval()
 
     def train(self, mode: bool = True):
@@ -172,12 +197,14 @@ def build_selective_expandable_resnet18(
     weights: models.ResNet18_Weights | None = None,
     gate_init: float = -2.0,
     freeze_shared_after_base: bool = True,
+    mode: str = "residual",
 ) -> tuple[SelectiveExpandableResNet18, int]:
     backbone = SelectiveExpandableResNet18(
         pretrained=pretrained,
         weights=weights,
         gate_init=gate_init,
         freeze_shared_after_base=freeze_shared_after_base,
+        mode=mode,
     )
     return backbone, backbone.feature_dim
 

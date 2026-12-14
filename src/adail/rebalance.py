@@ -122,6 +122,25 @@ class GaussianClassBank:
             self.covs[class_id] = self.covs[class_id] + delta_cov.detach().double().cpu()
         self._invalidate(class_id)
 
+    @torch.no_grad()
+    def lift(self, index: torch.Tensor) -> None:
+        """Re-index every stored Gaussian after a concat expansion.
+
+        The new branch starts as a copy of the previous one, so a feature after
+        expansion is ``x[index]`` of the feature before it and the lifted mean
+        and covariance are exact (the covariance becomes singular across the
+        copied block, which the shrinkage in ``covariance`` handles).
+        """
+
+        index = index.detach().long().cpu()
+        self.means = {k: v.index_select(0, index).clone() for k, v in self.means.items()}
+        self.covs = {
+            k: v.index_select(0, index).index_select(1, index).clone() for k, v in self.covs.items()
+        }
+        self.feature_dim = int(index.numel())
+        self._chol_cache = {}
+        self._prec_cache = {}
+
     def covariance(self, class_id: int) -> torch.Tensor:
         """Shrunk, scaled covariance used for sampling and Mahalanobis distance."""
 

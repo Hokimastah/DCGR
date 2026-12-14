@@ -34,6 +34,14 @@ L_total = L_cb_focal
 
 Rumus lengkap ada di [`docs/FORMULAS.md`](docs/FORMULAS.md).
 
+### Baru di 0.8.0: DCGR-concat
+
+`expansion_mode="concat"` menggabungkan output branch seperti DER/LO2LN, sehingga
+fitur kelas lama tidak pernah berubah ketika branch baru belajar. Bobot kelas lama
+di koordinat lama dibekukan dan fase *old* hanya melatih bobot kelas baru di
+koordinat lama, sama seperti LO2LN. Aktifkan dengan `ADAILConfig.dcgr_concat(...)`
+atau `configs/dcgr_concat/`. Rincian ada di [`docs/DCGR.md`](docs/DCGR.md) bagian 6.
+
 ### Baru di 0.7.0: DCGR
 
 **Drift-Compensated Gaussian Rebalancing** menangani imbalance di satu tempat:

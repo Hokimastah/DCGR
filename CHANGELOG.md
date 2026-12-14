@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.8.0 (2026-12-14): DCGR-concat
+
+Everything new is off by default (`expansion_mode="residual"`), so 0.7.0
+configurations give the same runs. `ADAILConfig.dcgr_concat(...)` and
+`configs/dcgr_concat/` turn it on. See `docs/DCGR.md` section 6.
+
+### Added
+
+- `expansion_mode="concat"`: DER/LO2LN representation. Branch outputs are
+  concatenated (512 per task) instead of being added through a gated
+  projection, so the coordinates of earlier branches never change.
+- `concat_classifier_init` (`"random"`, LO2LN, or `"copy"`): how the
+  classifier columns of a new branch start. Prototypes and the Gaussian bank
+  are lifted exactly (`lift_index`, `PrototypeBank.lift`,
+  `GaussianClassBank.lift`).
+- `freeze_old_classifier_weights` (concat only): old-class weights on the old
+  coordinates never move again; in the stability phase every weight on the new
+  branch is frozen too, so that phase trains new-class weights on the frozen
+  coordinates only (LO2LN `old_weights`/`new_dim_weights`). Implemented with
+  an element mask that restores values and momentum after the SGD step.
+- Drift compensation lifts the teacher features in concat mode, so old-class
+  Gaussians move only along the new branch.
+- `ADAILConfig.dcgr_concat` / `DCGR_CONCAT_DEFAULTS`: concat + LO2LN ranking
+  (10 x margin 0.4, cosine, no ordinal shrink), distillation on all samples,
+  aux weight 1.0, no old-phase multipliers, no training-feature recalibration.
+- Checkpoints store `frozen_feature_dim`; loading rebuilds the wider classifier.
+- `tests/test_concat.py` (11 tests).
+
+### Fixed
+
+- The linear auxiliary head kept the fused width after `resize_classes`; it
+  now keeps its own input width (one branch).
+
 ## 0.7.0 (2026-12-13): DCGR
 
 Everything new is off by default, so 0.6.0 configurations give the same runs.

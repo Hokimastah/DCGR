@@ -46,6 +46,13 @@ class PrototypeBank(nn.Module):
         self.initialized = self.initialized[:num_classes].clone()
 
     @torch.no_grad()
+    def lift(self, index: torch.Tensor) -> None:
+        """Re-index the feature coordinates (concat expansion, see ``lift_index``)."""
+
+        index = index.to(self.vectors.device)
+        self.vectors = self.vectors.index_select(1, index).clone()
+
+    @torch.no_grad()
     def update(self, features: torch.Tensor, labels: torch.Tensor, *, reset: bool = False) -> None:
         """Update prototypes with class-wise EMA (or overwrite when reset=True)."""
 

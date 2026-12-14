@@ -4,7 +4,7 @@ A PyTorch research library for class-incremental medical image classification.
 """
 
 from .baselines import build_lo2ln_command, get_lo2ln_experiment
-from .config import DCGR_DEFAULTS, ADAILConfig, DataConfig, OptimConfig
+from .config import DCGR_CONCAT_DEFAULTS, DCGR_DEFAULTS, ADAILConfig, DataConfig, OptimConfig
 from .metrics import (
     accuracy,
     average_accuracy,
@@ -21,6 +21,7 @@ from .trainer import ADAILTrainer
 __all__ = [
     "ADAILConfig",
     "DCGR_DEFAULTS",
+    "DCGR_CONCAT_DEFAULTS",
     "DataConfig",
     "OptimConfig",
     "ADAILNet",
@@ -37,4 +38,4 @@ __all__ = [
     "quadratic_weighted_kappa",
 ]
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"

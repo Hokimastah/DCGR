@@ -15,6 +15,25 @@ if TYPE_CHECKING:
     from adail.config import ADAILConfig
 
 
+def lift_index(old_dim: int, new_dim: int, block: int, device=None) -> torch.Tensor:
+    """Coordinate map of a concat expansion: keep every old coordinate and fill
+    each new ``block`` with a copy of the last one.
+
+    A new concat branch starts as an exact copy of the previous branch, so a
+    feature right after expansion is exactly ``x[:, lift_index(...)]`` of the
+    feature before it. Prototypes, Gaussian statistics and teacher features are
+    lifted with the same map, which keeps them exact in the new space.
+    """
+
+    old_dim, new_dim, block = int(old_dim), int(new_dim), int(block)
+    if new_dim < old_dim or block <= 0 or old_dim < block:
+        raise ValueError("invalid lift dimensions")
+    index = list(range(old_dim))
+    while len(index) < new_dim:
+        index.extend(range(old_dim - block, old_dim))
+    return torch.as_tensor(index[:new_dim], dtype=torch.long, device=device)
+
+
 class CosineClassifier(nn.Module):
     """Normalized classifier with an optional learned logit scale."""
 
@@ -65,6 +84,32 @@ class CosineClassifier(nn.Module):
             return
         self.resize(new_num_classes)
 
+    @torch.no_grad()
+    def lift_inputs(
+        self, index: torch.Tensor, init: str = "copy", old_dim: int | None = None
+    ) -> None:
+        """Grow the input columns after a concat expansion (see ``lift_index``).
+
+        ``init="copy"`` copies the last block into the new columns. With one
+        old branch this leaves every cosine unchanged, because both the weight
+        and the feature are duplicated. ``init="random"`` (LO2LN) fills the
+        new columns with small uniform noise, so every class keeps relying on
+        the frozen coordinates until training gives the new branch weight.
+        """
+
+        index = index.to(self.weight.device)
+        weight = self.weight.detach().index_select(1, index).clone()
+        if init == "random":
+            if old_dim is None:
+                raise ValueError("old_dim is required for random initialization")
+            # LO2LN: U(-1/sqrt(dim), 1/sqrt(dim)), here relative to the row norm.
+            bound = self.weight.detach().norm(dim=1).mean() / float(index.numel()) ** 0.5
+            weight[:, old_dim:].uniform_(-1.0, 1.0).mul_(bound)
+        elif init != "copy":
+            raise ValueError("init must be 'copy' or 'random'")
+        self.weight = nn.Parameter(weight)
+        self.in_features = int(index.numel())
+
     def resize(self, num_classes: int) -> None:
         """Grow (new rows randomly initialized) or shrink to `num_classes` rows."""
 
@@ -98,6 +143,7 @@ class ADAILNet(nn.Module):
         dynamic_expansion: bool = True,
         dynamic_gate_init: float = -2.0,
         freeze_shared_after_base: bool = True,
+        expansion_mode: str = "residual",
     ) -> None:
         super().__init__()
         if backbone is None:
@@ -106,6 +152,7 @@ class ADAILNet(nn.Module):
                     pretrained=pretrained_backbone,
                     gate_init=dynamic_gate_init,
                     freeze_shared_after_base=freeze_shared_after_base,
+                    mode=expansion_mode,
                 )
             else:
                 backbone, inferred_dim = build_resnet18_backbone(pretrained=pretrained_backbone)
@@ -115,6 +162,8 @@ class ADAILNet(nn.Module):
 
         self.backbone = backbone
         self.feature_dim = feature_dim
+        # Width of one branch; the auxiliary head always sees one branch.
+        self.branch_dim = int(getattr(backbone, "branch_dim", feature_dim))
         self.classifier_type = classifier_type
         if classifier_type == "cosine":
             self.classifier: nn.Module = CosineClassifier(
@@ -124,14 +173,14 @@ class ADAILNet(nn.Module):
                 learnable_scale=learnable_cosine_scale,
             )
             self.aux_classifier: nn.Module = CosineClassifier(
-                feature_dim,
+                self.branch_dim,
                 num_classes + 1,
                 scale=cosine_scale,
                 learnable_scale=learnable_cosine_scale,
             )
         elif classifier_type == "linear":
             self.classifier = nn.Linear(feature_dim, num_classes)
-            self.aux_classifier = nn.Linear(feature_dim, num_classes + 1)
+            self.aux_classifier = nn.Linear(self.branch_dim, num_classes + 1)
         else:
             raise ValueError("classifier_type must be 'cosine' or 'linear'")
         self.prototypes = PrototypeBank(
@@ -167,6 +216,7 @@ class ADAILNet(nn.Module):
             dynamic_expansion=config.dynamic_expansion,
             dynamic_gate_init=config.dynamic_gate_init,
             freeze_shared_after_base=config.freeze_shared_after_base,
+            expansion_mode=config.expansion_mode,
         )
 
     @property
@@ -180,6 +230,10 @@ class ADAILNet(nn.Module):
     @property
     def num_branches(self) -> int:
         return int(getattr(self.backbone, "num_branches", 1))
+
+    @property
+    def is_concat(self) -> bool:
+        return getattr(self.backbone, "mode", "residual") == "concat"
 
     def forward_details(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
         if hasattr(self.backbone, "forward_details"):
@@ -246,17 +300,48 @@ class ADAILNet(nn.Module):
             if self.aux_classifier.bias is not None:
                 nn.init.zeros_(self.aux_classifier.bias)
 
-    def expand_representation(self) -> bool:
-        """Add a high-level feature branch when the backbone supports it."""
+    def expand_representation(self, classifier_init: str = "copy") -> bool:
+        """Add a high-level feature branch when the backbone supports it.
+
+        In concat mode the fused feature grows by one branch. Prototypes are
+        lifted exactly with ``lift_index`` (the new branch is a copy of the
+        previous one); the classifier's new columns are initialized as
+        ``classifier_init`` says (see ``CosineClassifier.lift_inputs``).
+        """
 
         if not hasattr(self.backbone, "expand"):
             return False
+        old_dim = int(getattr(self.backbone, "feature_dim", self.feature_dim))
         self.backbone.expand()
+        new_dim = int(getattr(self.backbone, "feature_dim", self.feature_dim))
+        if new_dim != old_dim:
+            index = lift_index(
+                old_dim, new_dim, self.branch_dim, device=next(self.parameters()).device
+            )
+            if isinstance(self.classifier, CosineClassifier):
+                self.classifier.lift_inputs(index, init=classifier_init, old_dim=old_dim)
+            else:
+                old = self.classifier
+                new = nn.Linear(new_dim, old.out_features, bias=old.bias is not None).to(
+                    old.weight.device
+                )
+                with torch.no_grad():
+                    new.weight.copy_(old.weight.index_select(1, index))
+                    if classifier_init == "random":
+                        bound = 1.0 / float(new_dim) ** 0.5
+                        new.weight[:, old_dim:].uniform_(-bound, bound)
+                    if old.bias is not None:
+                        new.bias.copy_(old.bias)
+                self.classifier = new
+            self.prototypes.lift(index)
+            self.feature_dim = new_dim
         return True
 
     def ensure_num_branches(self, count: int) -> None:
-        if hasattr(self.backbone, "ensure_num_branches"):
-            self.backbone.ensure_num_branches(count)
+        if not hasattr(self.backbone, "expand"):
+            return
+        while self.num_branches < int(count):
+            self.expand_representation()
 
     def configure_phase(self, phase: str) -> None:
         """Toggle the newest representation for new/old alternating phases."""
@@ -294,19 +379,28 @@ class ADAILNet(nn.Module):
         class_ids: list[int],
         features: torch.Tensor,
         labels: torch.Tensor,
+        aux_features: torch.Tensor | None = None,
     ) -> None:
-        """Initialize class weights and prototypes from feature centroids."""
+        """Initialize class weights and prototypes from feature centroids.
+
+        ``aux_features`` (the newest branch only) imprint the auxiliary head when
+        it is narrower than the fused feature, as in concat mode.
+        """
 
         vectors = []
+        aux_vectors = []
         valid_ids = []
         for class_id in class_ids:
             mask = labels == int(class_id)
             if bool(mask.any()):
                 valid_ids.append(int(class_id))
                 vectors.append(features[mask].mean(dim=0))
+                if aux_features is not None:
+                    aux_vectors.append(aux_features[mask].mean(dim=0))
         if not vectors:
             return
         stacked = torch.stack(vectors).to(next(self.parameters()).device)
+        aux_stacked = torch.stack(aux_vectors).to(stacked.device) if aux_vectors else stacked
         label_tensor = torch.as_tensor(valid_ids, device=stacked.device, dtype=torch.long)
         self.prototypes.update(stacked, label_tensor)
         if isinstance(self.classifier, CosineClassifier):
@@ -316,7 +410,10 @@ class ADAILNet(nn.Module):
             if self.classifier.bias is not None:
                 self.classifier.bias.index_fill_(0, label_tensor, 0.0)
         if isinstance(self.aux_classifier, CosineClassifier):
-            self.aux_classifier.imprint(valid_ids, stacked)
+            if aux_stacked.shape[1] == self.aux_classifier.in_features:
+                self.aux_classifier.imprint(valid_ids, aux_stacked)
+            elif stacked.shape[1] == self.aux_classifier.in_features:
+                self.aux_classifier.imprint(valid_ids, stacked)
 
     def expand_classes(self, new_num_classes: int) -> None:
         """Expand classifier/prototypes while preserving old weights."""
@@ -354,7 +451,9 @@ class ADAILNet(nn.Module):
             self.classifier = new_classifier
             old_aux = self.aux_classifier
             new_aux = nn.Linear(
-                self.feature_dim, num_classes + 1, bias=getattr(old_aux, "bias", None) is not None
+                old_aux.in_features,
+                num_classes + 1,
+                bias=getattr(old_aux, "bias", None) is not None,
             ).to(old_aux.weight.device)
             kept_aux = min(num_classes + 1, old_aux.out_features)
             with torch.no_grad():
